@@ -10,14 +10,17 @@ establish that a particular deployment matches this repository.
 
 | Component | Responsibility |
 | --- | --- |
-| `Ramp`, `RampETH`, `RwaRamp` | Concrete Hooks, liquidity settlement, ERC6909 shares, fee accounting and native/RWA extensions |
-| `BaseHook`, `FeePolicyMath`, `MidBlockFeeMath` | Hook permissions, dynamic fees, bounded keeper overrides and optional Mid-block fees |
-| `ClaimFeePolicy`, `LedgerTypes` | Historical claim-fee policy and shared accounting types |
-| `MarketCalendar`, `CalendarLib`, `SessionLib` | Controller-only RWA settings, trading sessions and calendar fee curves |
+| `Ramp`, `RampETH`, `RwaRamp` | V1 concrete Hooks, liquidity settlement, ERC6909 shares, fee accounting and native/RWA extensions |
+| `BaseHook`, `FeePolicyMath`, `MidBlockFeeMath` | V1 Hook permissions, dynamic fees, bounded keeper overrides and optional Mid-block fees |
+| `RampV2`, `RampETHV2`, `RwaRampV2` | V2 concrete Hooks extending `BaseHookV2` with optional Temporary Fee support |
+| `BaseHookV2`, `TemporaryFeeController`, `TemporaryFeeMath`, `TemporaryFeeTypes`, `TemporaryFeeAddress` | V2 Hook base, per-Hook non-upgradeable Temporary Fee state/math and address discovery |
+| `ClaimFeePolicy`, `LedgerTypes` | Shared historical claim-fee policy and accounting types |
+| `MarketCalendar`, `CalendarLib`, `SessionLib` | Shared controller-only RWA settings, trading sessions and calendar fee curves |
 
-These 11 Solidity files under `src/` form the production review scope. Ramp's
-liquidity and share-accounting functions are part of the concrete Hook contracts
-and remain in scope alongside the swap callbacks. `BaseHook` is abstract.
+These 19 Solidity files under `src/` (11 V1/shared files and 8 V2 files under
+`src/v2/`) form the production review scope. Ramp's liquidity and
+share-accounting functions are part of the concrete Hook contracts and remain in
+scope alongside the swap callbacks. `BaseHook` and `BaseHookV2` are abstract.
 
 Application Routers, aggregator integration, readers, pool discovery registries,
 standalone test tokens, deployment scripts and deployment records are excluded.
@@ -27,7 +30,7 @@ chain transactions.
 
 ## Routing behavior
 
-All three concrete Hooks use the same callback permissions:
+All six concrete Hooks (V1 and V2) use the same callback permissions:
 
 | Property | Behavior |
 | --- | --- |
@@ -41,7 +44,7 @@ All three concrete Hooks use the same callback permissions:
 
 PoolManager retains AMM settlement and protocol-fee processing. Ramp's claim-fee
 accounting concerns the distribution of collected position fees and is separate
-from Uniswap's AMM protocol fee. Dynamic fees, including enabled Mid-block fees,
+from Uniswap's AMM protocol fee. Dynamic fees, including enabled Mid-block and V2 Temporary fees,
 are state-dependent; a quote can change before execution. Governance controls
 and pause behavior are described below.
 
@@ -58,7 +61,11 @@ controls pool settings, fee recipients, pause policy and role assignments.
 Keepers can only call selectors assigned to their roles; fee overrides remain
 bounded by the pool floor, cap, discount limit and TTL. Mid-block configuration
 requires its own authorized selector and does not automatically grant keepers
-additional permission. Actual authority roles and delays must be checked against
+additional permission. On V2 Hooks, each Hook deploys its own immutable,
+non-upgradeable `TemporaryFeeController` (which holds no tokens or LP
+positions, accepts `beforeSwap` state updates only from its controlling Hook,
+and is configured independently via `AccessManaged` without inheriting keeper
+permissions from the Hook). Actual authority roles and delays must be checked against
 the deployment under review; this source does not attest a live multisig setup.
 
 Pausing a Hook pauses deposits, withdrawals, swaps, claims and share transfers
@@ -91,16 +98,29 @@ a failed transaction rolls it back. Every successful Mid-block configuration
 update clears that pool's observation, including disable or unchanged settings.
 
 `currentFee` reports the ordinary policy; `executionFee` includes the live
-Mid-block surcharge. These are current-state queries, not historical or
+Mid-block surcharge (and, on V2 Hooks, the live Temporary Fee surcharge, capped
+at the pool's `maxFee`). These are current-state queries, not historical or
 next-block guarantees. The immutable MidBlockFeeMath component uses full-width
 integer arithmetic. Its surcharge calculation has a 200,000-gas static-call
 budget; a revert, malformed result or result above midCap falls back to the
 ordinary fee without erasing the observation. Other Hook errors still revert.
 
+V2 Hooks (`RampV2`, `RampETHV2`, `RwaRampV2`) additionally support an optional
+per-pool Temporary Fee (disabled by default) managed by `TemporaryFeeController`
+and `TemporaryFeeMath`. When enabled, it tracks a full-width price EMA and
+variance EMA across blocks, charging a bounded temporary surcharge on
+return-direction swaps when price displacement exceeds the dynamic variance
+threshold. Like Mid-block Fee, `TemporaryFeeMath` runs with a 200,000-gas
+static-call budget; math failure fails open to zero temporary surcharge for that
+block while preserving the last confirmed EMA/variance checkpoint, whereas
+insufficient caller gas (`MIN_CALCULATION_GAS = 208,174`) or malformed
+component preview responses revert atomically. Every `setTemporaryFeeConfig`
+update clears that pool's Temporary Fee state.
+
 ## Assets and networks
 
-`Ramp` and `RwaRamp` settle ERC20 currencies. `RampETH` also handles native assets,
-including BNB on BSC. On Arc, business settlement uses the ERC20 USDC interface
+`Ramp`, `RwaRamp`, `RampV2` and `RwaRampV2` settle ERC20 currencies. `RampETH`
+and `RampETHV2` also handle native assets, including BNB on BSC. On Arc, business settlement uses the ERC20 USDC interface
 at `0x3600000000000000000000000000000000000000` (6 decimals); do not use RampETH
 or native USDC as a pool currency there. Native USDC is required for gas and
 shares its underlying balance with the ERC20 interface. Local standard-EVM tests
@@ -116,6 +136,8 @@ Clone this repository with recursive submodules, then run from its root:
 git submodule update --init --recursive --depth 1
 python3 script/check_dependencies.py
 python3 script/generate_mid_block_vectors.py --check
+python3 script/generate_temporary_fee_vectors.py --check
+python3 script/generate_temporary_fee_scenarios.py --check
 forge build --sizes
 forge test --summary --threads 1
 forge fmt --check src test
@@ -135,19 +157,24 @@ source retain their SPDX notices.
 
 ## Tests
 
-Local verification on 22 October 2026: **360 tests passed across 27 suites, with
-zero failures or skips**. A clean build, dependency validation, formatting check
-and reproduction of all 384 mathematical oracle vectors also passed. These
-results apply to the retained Hook source and tests; compiler and linter warnings
-remain. They do not establish live-network behavior or deployment verification.
+Local verification on 7 December 2026: **483 tests passed across 37 suites, with
+zero failures or skips** (360 tests across 27 V1/shared suites plus 123 tests
+across 10 V2 suites). A clean build, dependency validation, formatting check,
+reproduction of all 384 Mid-block oracle vectors, 264 Temporary Fee arithmetic
+vectors, 792 unbounded-policy vectors and 272 continuous scenario transitions
+also passed. These results apply to the retained Hook source and tests; compiler
+and linter warnings remain. They do not establish live-network behavior or
+deployment verification.
 
 Regression tests cover ERC20/native settlement, shares, LP/protocol fee
 accounting, claim operators, permissions, pauses, reentrancy and recipient
-failures, RWA calendars, dynamic fee bounds and Mid-block behavior. The
-Mid-block tests exercise all three concrete Hooks directly with PoolManager,
-including both directions, block transitions, exact-output swaps, fee caps,
-configuration permissions, module failures, transaction rollback and pool
-isolation. Mathematical coverage includes 384 reproducible arbitrary-precision
-Python oracle vectors over the uint160 price domain.
+failures, RWA calendars, dynamic fee bounds, Mid-block behavior and V2 Temporary
+Fee behavior. The Mid-block and V2 Temporary Fee tests exercise all concrete
+Hooks directly with PoolManager, including both directions, block transitions,
+exact-output swaps, fee caps, configuration permissions, module failures,
+low-gas atomic reverts, transaction rollback and pool isolation. Mathematical
+coverage includes 384 Mid-block arbitrary-precision Python oracle vectors and
+264/792/272 Temporary Fee arithmetic, policy and scenario oracle vectors over
+the uint160 price domain.
 
 Dedicated batch-claim tests are not included.
